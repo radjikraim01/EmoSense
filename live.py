@@ -2,7 +2,7 @@ import os
 import cv2
 import numpy as np
 from tensorflow.keras.models import load_model
-from facenet_pytorch import InceptionResnetV1, MTCNN as FaceNetMTCNN
+from facenet_pytorch import MTCNN as FaceNetMTCNN
 import tkinter as tk
 from tkinter import messagebox
 import threading
@@ -17,7 +17,6 @@ class LiveEmotionDetectionApp:
         self.queue = queue.Queue()
         self.model = load_model('fer2013_custom_model.h5')
         self.face_net_detector = FaceNetMTCNN()
-        self.face_net_model = InceptionResnetV1(pretrained='vggface2').eval()
         self.emotion_label = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
         self.emotion_colors = {
             'Angry': (0, 0, 255), 'Disgust': (0, 255, 0), 'Fear': (255, 0, 0),
@@ -32,6 +31,7 @@ class LiveEmotionDetectionApp:
         self.alert_cooldown = tk.DoubleVar(value=10.0)  # Cooldown in seconds
         self.last_alert_time = 0
         self.emotion_timers = {}
+        self.detection_scale = 0.5
         self.init_gui()
 
     def init_gui(self):
@@ -179,7 +179,6 @@ class LiveEmotionDetectionApp:
                 break
 
             faces = self.detect_faces(frame)
-            print(f"Detected faces: {faces}")
 
             for (x, y, x2, y2) in faces:
                 face = frame[y:y2, x:x2]
@@ -189,7 +188,7 @@ class LiveEmotionDetectionApp:
                 resized_face = cv2.resize(gray_face, (48, 48))
                 normalized_face = resized_face / 255.0
                 reshaped_face = np.reshape(normalized_face, (1, 48, 48, 1))
-                emotion_prediction = self.model.predict(reshaped_face)
+                emotion_prediction = self.model.predict(reshaped_face, verbose=0)
                 max_index = np.argmax(emotion_prediction[0])
                 emotion_label = self.emotion_label[max_index]
                 emotion_color = self.emotion_colors[emotion_label]
@@ -221,12 +220,20 @@ class LiveEmotionDetectionApp:
                 self.queue.put(lambda: threading.Thread(target=self.alert_user, args=(emotion_label,)).start())
 
     def detect_faces(self, frame):
-        faces = []
+        frame_h, frame_w = frame.shape[:2]
+        small_frame = cv2.resize(frame, (0, 0), fx=self.detection_scale, fy=self.detection_scale)
+        boxes, _ = self.face_net_detector.detect(cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB))
 
-        boxes, _ = self.face_net_detector.detect(frame)
+        faces = []
         if boxes is not None:
+            inv = 1.0 / self.detection_scale
             for (x1, y1, x2, y2) in boxes:
-                faces.append([int(x1), int(y1), int(x2), int(y2)])
+                x1 = max(0, min(int(x1 * inv), frame_w - 1))
+                y1 = max(0, min(int(y1 * inv), frame_h - 1))
+                x2 = max(0, min(int(x2 * inv), frame_w))
+                y2 = max(0, min(int(y2 * inv), frame_h))
+                if x2 > x1 and y2 > y1:
+                    faces.append([x1, y1, x2, y2])
 
         return self.non_max_suppression(np.array(faces), overlapThresh=0.3)
 

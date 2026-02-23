@@ -3,8 +3,7 @@ import cv2
 import numpy as np
 from tensorflow.keras.models import load_model
 import dlib
-from facenet_pytorch import InceptionResnetV1, MTCNN as FaceNetMTCNN
-import torch
+from facenet_pytorch import MTCNN as FaceNetMTCNN
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import threading
@@ -14,14 +13,14 @@ model = load_model('fer2013_custom_model.h5')
 
 # Create Dlib detector and shape predictor
 detector = dlib.get_frontal_face_detector()
-shape_predictor = dlib.shape_predictor('shape_predictor_68_face_landmarks.dat')
 
 # Load OpenCV Haar Cascade face detector
 haar_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
 
-# Initialize FaceNet model for secondary face verification
+# Initialize MTCNN detector for secondary face verification
 face_net_detector = FaceNetMTCNN()
-face_net_model = InceptionResnetV1(pretrained='vggface2').eval()
+
+DETECTION_SCALE = 0.5
 
 # Emotion labels
 emotion_label = ['Angry', 'Disgust', 'Fear', 'Happy', 'Sad', 'Surprise', 'Neutral']
@@ -154,6 +153,51 @@ def _create_tracker():
         return cv2.legacy.TrackerMIL_create()
     raise RuntimeError("OpenCV TrackerMIL_create not available. Install opencv-contrib-python.")
 
+def detect_faces_combined(frame, overlap_thresh=0.3):
+    frame_height, frame_width = frame.shape[:2]
+    small_frame = cv2.resize(frame, (0, 0), fx=DETECTION_SCALE, fy=DETECTION_SCALE)
+    small_h, small_w = small_frame.shape[:2]
+
+    gray_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2GRAY)
+    rgb_small = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
+
+    faces = []
+
+    mtcnn_boxes, _ = face_net_detector.detect(rgb_small)
+    if mtcnn_boxes is not None:
+        for (x1, y1, x2, y2) in mtcnn_boxes:
+            faces.append((x1, y1, x2, y2))
+
+    detected_faces_dlib = detector(gray_small)
+    for face in detected_faces_dlib:
+        x, y, w, h = face.left(), face.top(), face.width(), face.height()
+        faces.append((x, y, x + w, y + h))
+
+    detected_faces_haar = haar_cascade.detectMultiScale(gray_small, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+    for (x, y, w, h) in detected_faces_haar:
+        faces.append((x, y, x + w, y + h))
+
+    if not faces:
+        return []
+
+    faces = np.array(faces, dtype=np.float32)
+    nms_faces = nms(faces, overlap_thresh)
+
+    scaled_faces = []
+    inv_scale = 1.0 / DETECTION_SCALE
+    for (x1, y1, x2, y2) in nms_faces:
+        x1 = int(x1 * inv_scale)
+        y1 = int(y1 * inv_scale)
+        x2 = int(x2 * inv_scale)
+        y2 = int(y2 * inv_scale)
+
+        clamped = _clamp_bbox(x1, y1, x2, y2, frame_width, frame_height)
+        if clamped:
+            cx1, cy1, cx2, cy2 = clamped
+            scaled_faces.append((cx1, cy1, cx2 - cx1, cy2 - cy1))
+
+    return scaled_faces
+
 def process_video(video_path, output_path, start_time, end_time, progress_bar):
     cap = cv2.VideoCapture(video_path)
 
@@ -202,39 +246,7 @@ def process_video(video_path, output_path, start_time, end_time, progress_bar):
                 new_trackers.append(tracker)
 
         if frame_count % detection_interval == 0:
-            faces = []
-            gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            detected_faces_dlib = detector(gray_frame)
-            detected_faces_haar = haar_cascade.detectMultiScale(gray_frame, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
-
-            for face in detected_faces_dlib:
-                x, y, w, h = face.left(), face.top(), face.width(), face.height()
-                faces.append((x, y, x + w, y + h))
-            
-            for (x, y, w, h) in detected_faces_haar:
-                faces.append((x, y, x + w, y + h))
-
-            faces = np.array(faces)
-            nms_faces = nms(faces, 0.3)
-
-            verified_faces = []
-            for (x1, y1, x2, y2) in nms_faces:
-                clamped = _clamp_bbox(x1, y1, x2, y2, frame_width, frame_height)
-                if not clamped:
-                    continue
-                x1, y1, x2, y2 = clamped
-                face_roi = frame[y1:y2, x1:x2]
-                if face_roi.size == 0:
-                    continue
-                if verify_face(face_roi):
-                    landmarks = shape_predictor(
-                        cv2.cvtColor(face_roi, cv2.COLOR_BGR2RGB),
-                        dlib.rectangle(0, 0, x2 - x1, y2 - y1),
-                    )
-                    if landmarks:
-                        verified_faces.append((x1, y1, x2 - x1, y2 - y1))
-            
-            faces = verified_faces
+            faces = detect_faces_combined(frame)
             print(f"Detected {len(faces)} faces at frame {frame_count}")
         else:
             faces = []
@@ -257,14 +269,21 @@ def process_video(video_path, output_path, start_time, end_time, progress_bar):
 
         for tracker in trackers:
             (x, y, w, h) = [int(v) for v in tracker['bbox']]
+            clamped = _clamp_bbox(x, y, x + w, y + h, frame_width, frame_height)
+            if not clamped:
+                continue
+            x1, y1, x2, y2 = clamped
+            x, y, w, h = x1, y1, x2 - x1, y2 - y1
             face_roi = frame[y:y+h, x:x+w]
+            if face_roi.size == 0:
+                continue
 
             gray_face_roi = cv2.cvtColor(face_roi, cv2.COLOR_BGR2GRAY)
             resized_face = cv2.resize(gray_face_roi, (48, 48))
             resized_face = resized_face / 255.0
             resized_face = np.expand_dims(resized_face, axis=-1)
 
-            predictions = model.predict(np.expand_dims(resized_face, axis=0))
+            predictions = model.predict(np.expand_dims(resized_face, axis=0), verbose=0)
             dominant_emotion_index = np.argmax(predictions)
             dominant_emotion = emotion_label[dominant_emotion_index]
 
@@ -301,16 +320,6 @@ def process_video(video_path, output_path, start_time, end_time, progress_bar):
         print(f'{emotion}: {overall_emotion_count[i]}')
 
     print(f'Total Unique Faces Detected: {len(known_faces)}')
-
-def verify_face(face_img):
-    try:
-        face_img = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
-        face_tensor = face_net_detector(face_img)
-        if face_tensor is not None:
-            return True
-    except:
-        pass
-    return False
 
 video_path = tk.StringVar()
 output_directory = tk.StringVar()
